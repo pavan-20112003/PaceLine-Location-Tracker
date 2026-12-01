@@ -14,9 +14,34 @@ interface UseBroadcasterOptions {
     reportedSpeedMs?: number | null;
     timestamp?: number;
   }) => boolean;
+  startSessionViaWs: (payload: {
+    name: string;
+    lat: number;
+    lng: number;
+    accuracy?: number | null;
+    heading?: number | null;
+    reportedSpeedMs?: number | null;
+  }) => Promise<StartSessionResponse>;
+  stopSessionViaWs: (sessionId: string, ownerToken: string) => Promise<void>;
 }
 
-export function useBroadcaster({ sendLocationViaWs }: UseBroadcasterOptions) {
+async function readJsonSafe<T>(res: Response): Promise<{ parsed: (T & { error?: string }) | null; rawText: string }> {
+  const rawText = await res.text();
+  if (!rawText) {
+    return { parsed: null, rawText: '' };
+  }
+  try {
+    return { parsed: JSON.parse(rawText) as T & { error?: string }, rawText };
+  } catch {
+    return { parsed: null, rawText };
+  }
+}
+
+export function useBroadcaster({
+  sendLocationViaWs,
+  startSessionViaWs,
+  stopSessionViaWs,
+}: UseBroadcasterOptions) {
   const [name, setName] = useState('');
   const [permissionState, setPermissionState] = useState<GeoPermissionState>(() =>
     typeof navigator !== 'undefined' && 'geolocation' in navigator ? 'prompt' : 'unsupported'
@@ -123,12 +148,24 @@ export function useBroadcaster({ sendLocationViaWs }: UseBroadcasterOptions) {
 
     try {
       if (sessionId && ownerToken) {
-        await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/stop`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${ownerToken}`,
-          },
-        });
+        let stopped = false;
+        try {
+          const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/stop`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${ownerToken}`,
+            },
+          });
+          if (res.ok || res.status === 404) {
+            stopped = true;
+          }
+        } catch {
+          stopped = false;
+        }
+
+        if (!stopped) {
+          await stopSessionViaWs(sessionId, ownerToken);
+        }
       }
     } catch {
       // Server stale reaper also cleans up if network is momentarily offline
@@ -139,7 +176,7 @@ export function useBroadcaster({ sendLocationViaWs }: UseBroadcasterOptions) {
       setActiveSessionId(null);
       setIsStopping(false);
     }
-  }, [clearWatchers]);
+  }, [clearWatchers, stopSessionViaWs]);
 
   const startTracking = useCallback(
     async (overrideName?: string): Promise<PublicTrackerSession | null> => {
@@ -170,22 +207,56 @@ export function useBroadcaster({ sendLocationViaWs }: UseBroadcasterOptions) {
         setPermissionState('granted');
         lastPositionRef.current = initialPosition;
 
-        const res = await fetch('/api/sessions/start', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            name: trimmedName,
-            lat: initialPosition.coords.latitude,
-            lng: initialPosition.coords.longitude,
-            accuracy: initialPosition.coords.accuracy ?? null,
-            heading: initialPosition.coords.heading ?? null,
-            reportedSpeedMs: initialPosition.coords.speed ?? null,
-          }),
-        });
+        const startPayload = {
+          name: trimmedName,
+          lat: initialPosition.coords.latitude,
+          lng: initialPosition.coords.longitude,
+          accuracy: Number.isFinite(initialPosition.coords.accuracy) ? initialPosition.coords.accuracy : null,
+          heading:
+            initialPosition.coords.heading !== null && Number.isFinite(initialPosition.coords.heading)
+              ? initialPosition.coords.heading
+              : null,
+          reportedSpeedMs:
+            initialPosition.coords.speed !== null && Number.isFinite(initialPosition.coords.speed)
+              ? initialPosition.coords.speed
+              : null,
+        };
 
-        const data = (await res.json()) as StartSessionResponse & { error?: string };
-        if (!res.ok) {
-          throw new Error(data.error || 'Could not start live tracking.');
+        let data: StartSessionResponse | null = null;
+        let restStatus = 0;
+
+        try {
+          const res = await fetch('/api/sessions/start', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(startPayload),
+          });
+          restStatus = res.status;
+          const { parsed } = await readJsonSafe<StartSessionResponse>(res);
+          if (res.ok && parsed?.session && parsed?.ownerToken) {
+            data = parsed;
+          } else if (parsed?.error) {
+            throw new Error(parsed.error);
+          }
+        } catch (restErr) {
+          if (restErr instanceof Error && restStatus >= 400 && restStatus < 500 && restStatus !== 404 && restStatus !== 405) {
+            throw restErr;
+          }
+        }
+
+        if (!data) {
+          try {
+            data = await startSessionViaWs(startPayload);
+          } catch (wsErr) {
+            if (restStatus > 0) {
+              throw new Error(
+                `Unable to reach the live tracking server (HTTP ${restStatus}). Please reload the page and try again.`
+              );
+            }
+            throw wsErr instanceof Error
+              ? wsErr
+              : new Error('Unable to connect to the live tracking server.');
+          }
         }
 
         ownerTokenRef.current = data.ownerToken;
@@ -240,7 +311,7 @@ export function useBroadcaster({ sendLocationViaWs }: UseBroadcasterOptions) {
         setIsStarting(false);
       }
     },
-    [clearWatchers, name, pushPosition, stopTracking]
+    [clearWatchers, name, pushPosition, startSessionViaWs, stopTracking]
   );
 
   // Cleanly end the broadcast if the broadcaster closes the browser tab

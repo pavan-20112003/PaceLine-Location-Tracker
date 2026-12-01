@@ -122,6 +122,80 @@ function extractBearerToken(authHeader: string | undefined): string | null {
   return parts[1] || null;
 }
 
+function createSessionRecord(input: {
+  name: unknown;
+  lat: unknown;
+  lng: unknown;
+  accuracy?: unknown;
+  heading?: unknown;
+  reportedSpeedMs?: unknown;
+}):
+  | { ok: true; session: PublicTrackerSession; ownerToken: string }
+  | { ok: false; status: number; error: string } {
+  if (sessions.size >= MAX_ACTIVE_SESSIONS) {
+    return {
+      ok: false,
+      status: 429,
+      error: 'Maximum active broadcasts reached. Please try again shortly.',
+    };
+  }
+
+  const name = sanitizeName(input.name);
+  if (!name) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Please enter a valid display name (1–32 characters).',
+    };
+  }
+
+  if (!isValidLat(input.lat) || !isValidLng(input.lng)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Valid GPS coordinates are required to start tracking.',
+    };
+  }
+
+  const accuracy = parseOptionalNumber(input.accuracy, 0, 50000);
+  const heading = parseOptionalNumber(input.heading, 0, 360);
+  const reportedSpeedMs = parseOptionalNumber(input.reportedSpeedMs, 0, 400);
+  const initialSpeedKmh =
+    reportedSpeedMs !== null && reportedSpeedMs * 3.6 >= 1.2
+      ? Math.min(reportedSpeedMs * 3.6, 450)
+      : 0;
+
+  const now = Date.now();
+  const id = makeSessionId(name);
+  const ownerToken = crypto.randomBytes(32).toString('hex');
+
+  const record: InternalSessionRecord = {
+    id,
+    name,
+    tokenHash: hashToken(ownerToken),
+    lat: input.lat,
+    lng: input.lng,
+    accuracy,
+    heading,
+    currentSpeedKmh: initialSpeedKmh,
+    avgSpeedKmh: initialSpeedKmh,
+    maxSpeedKmh: initialSpeedKmh,
+    totalDistanceKm: 0,
+    speedSamplesSum: initialSpeedKmh,
+    speedSamplesCount: 1,
+    trail: [[input.lng, input.lat]],
+    startedAt: now,
+    updatedAt: now,
+  };
+
+  sessions.set(id, record);
+  return {
+    ok: true,
+    session: toPublicSession(record),
+    ownerToken,
+  };
+}
+
 function applyLocationUpdate(
   record: InternalSessionRecord,
   payload: {
@@ -142,7 +216,8 @@ function applyLocationUpdate(
   const isPlausibleStep = impliedKmh <= 1400;
 
   // Filter GPS drift when stationary: only accumulate distance when displacement exceeds minimal jitter
-  const minMoveMeters = payload.accuracy && payload.accuracy > 15 ? Math.min(payload.accuracy * 0.35, 18) : 3.5;
+  const minMoveMeters =
+    payload.accuracy && payload.accuracy > 15 ? Math.min(payload.accuracy * 0.35, 18) : 3.5;
 
   let nextCurrentSpeed = 0;
   if (payload.reportedSpeedMs !== null && payload.reportedSpeedMs >= 0) {
@@ -168,7 +243,6 @@ function applyLocationUpdate(
     if (!lastPoint || lastPoint[0] !== payload.lng || lastPoint[1] !== payload.lat) {
       record.trail.push([payload.lng, payload.lat]);
       if (record.trail.length > MAX_TRAIL_POINTS) {
-        // Keep the origin point and downsample older trail segments smoothly
         const head = record.trail[0];
         const tail = record.trail.slice(1).filter((_, idx) => idx % 2 === 1);
         record.trail = [head, ...tail];
@@ -202,7 +276,7 @@ function applyLocationUpdate(
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '16kb' }));
+  app.use(express.json({ limit: '16kb', type: ['application/json', 'application/*+json', 'text/plain'] }));
 
   const server = http.createServer(app);
   const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 16 * 1024 });
@@ -231,6 +305,62 @@ async function startServer() {
 
         if (msg.type === 'ping') {
           ws.send(JSON.stringify({ type: 'pong' } satisfies WsServerMessage));
+          return;
+        }
+
+        if (msg.type === 'session:start') {
+          const requestId = typeof msg.requestId === 'string' ? msg.requestId : '';
+          const result = createSessionRecord({
+            name: msg.name,
+            lat: msg.lat,
+            lng: msg.lng,
+            accuracy: msg.accuracy,
+            heading: msg.heading,
+            reportedSpeedMs: msg.reportedSpeedMs,
+          });
+          if (!result.ok) {
+            ws.send(
+              JSON.stringify({
+                type: 'session:error',
+                requestId,
+                error: result.error,
+              } satisfies WsServerMessage)
+            );
+            return;
+          }
+          ws.send(
+            JSON.stringify({
+              type: 'session:started',
+              requestId,
+              session: result.session,
+              ownerToken: result.ownerToken,
+            } satisfies WsServerMessage)
+          );
+          broadcast({ type: 'session:upsert', session: result.session });
+          return;
+        }
+
+        if (msg.type === 'session:stop') {
+          const requestId = typeof msg.requestId === 'string' ? msg.requestId : '';
+          if (typeof msg.sessionId !== 'string' || typeof msg.ownerToken !== 'string') return;
+          const record = sessions.get(msg.sessionId);
+          if (!record) {
+            ws.send(JSON.stringify({ type: 'session:stopped', requestId } satisfies WsServerMessage));
+            return;
+          }
+          if (!verifyToken(msg.ownerToken, record.tokenHash)) {
+            ws.send(
+              JSON.stringify({
+                type: 'session:error',
+                requestId,
+                error: 'Only the broadcaster browser can end this session.',
+              } satisfies WsServerMessage)
+            );
+            return;
+          }
+          sessions.delete(msg.sessionId);
+          broadcast({ type: 'session:ended', sessionId: msg.sessionId, name: record.name });
+          ws.send(JSON.stringify({ type: 'session:stopped', requestId } satisfies WsServerMessage));
           return;
         }
 
@@ -265,61 +395,25 @@ async function startServer() {
   });
 
   app.post('/api/sessions/start', (req, res) => {
-    if (sessions.size >= MAX_ACTIVE_SESSIONS) {
-      res.status(429).json({ error: 'Maximum active broadcasts reached. Please try again shortly.' });
-      return;
-    }
-
     const body = req.body ?? {};
-    const name = sanitizeName(body.name);
-    if (!name) {
-      res.status(400).json({ error: 'Please enter a valid display name (1–32 characters).' });
-      return;
-    }
-
-    if (!isValidLat(body.lat) || !isValidLng(body.lng)) {
-      res.status(400).json({ error: 'Valid GPS coordinates are required to start tracking.' });
-      return;
-    }
-
-    const accuracy = parseOptionalNumber(body.accuracy, 0, 50000);
-    const heading = parseOptionalNumber(body.heading, 0, 360);
-    const reportedSpeedMs = parseOptionalNumber(body.reportedSpeedMs, 0, 400);
-    const initialSpeedKmh =
-      reportedSpeedMs !== null && reportedSpeedMs * 3.6 >= 1.2
-        ? Math.min(reportedSpeedMs * 3.6, 450)
-        : 0;
-
-    const now = Date.now();
-    const id = makeSessionId(name);
-    const ownerToken = crypto.randomBytes(32).toString('hex');
-
-    const record: InternalSessionRecord = {
-      id,
-      name,
-      tokenHash: hashToken(ownerToken),
+    const result = createSessionRecord({
+      name: body.name,
       lat: body.lat,
       lng: body.lng,
-      accuracy,
-      heading,
-      currentSpeedKmh: initialSpeedKmh,
-      avgSpeedKmh: initialSpeedKmh,
-      maxSpeedKmh: initialSpeedKmh,
-      totalDistanceKm: 0,
-      speedSamplesSum: initialSpeedKmh,
-      speedSamplesCount: 1,
-      trail: [[body.lng, body.lat]],
-      startedAt: now,
-      updatedAt: now,
-    };
+      accuracy: body.accuracy,
+      heading: body.heading,
+      reportedSpeedMs: body.reportedSpeedMs,
+    });
 
-    sessions.set(id, record);
-    const publicSession = toPublicSession(record);
-    broadcast({ type: 'session:upsert', session: publicSession });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
 
+    broadcast({ type: 'session:upsert', session: result.session });
     res.status(201).json({
-      session: publicSession,
-      ownerToken,
+      session: result.session,
+      ownerToken: result.ownerToken,
     });
   });
 
@@ -384,6 +478,19 @@ async function startServer() {
       }
     }
   }, 30_000).unref();
+
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (req.path.startsWith('/api')) {
+      const message = err instanceof Error ? err.message : 'Unexpected server error.';
+      res.status(400).json({ error: message });
+      return;
+    }
+    next(err);
+  });
 
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {

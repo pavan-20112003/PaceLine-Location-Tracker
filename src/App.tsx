@@ -36,9 +36,15 @@ export default function App() {
     endedNotice,
     clearEndedNotice,
     sendLocationViaWs,
+    startSessionViaWs,
+    stopSessionViaWs,
   } = useLiveSessions();
 
-  const broadcaster = useBroadcaster({ sendLocationViaWs });
+  const broadcaster = useBroadcaster({
+    sendLocationViaWs,
+    startSessionViaWs,
+    stopSessionViaWs,
+  });
 
   const myActiveSession = useMemo(() => {
     if (!broadcaster.activeSessionId) return null;

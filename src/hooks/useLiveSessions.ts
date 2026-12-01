@@ -1,10 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { PublicTrackerSession, WsClientMessage, WsServerMessage } from '../types/tracking';
+import type {
+  PublicTrackerSession,
+  StartSessionResponse,
+  WsClientMessage,
+  WsServerMessage,
+} from '../types/tracking';
 
 interface EndedNotification {
   sessionId: string;
   name: string;
   endedAt: number;
+}
+
+interface PendingWsRequest {
+  resolve: (value: unknown) => void;
+  reject: (err: Error) => void;
+  timer: number;
 }
 
 export function useLiveSessions() {
@@ -16,13 +27,16 @@ export function useLiveSessions() {
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const heartbeatTimerRef = useRef<number | null>(null);
+  const pendingRequestsRef = useRef<Map<string, PendingWsRequest>>(new Map());
   const unmountedRef = useRef(false);
 
   const fetchSnapshot = useCallback(async () => {
     try {
       const res = await fetch('/api/sessions');
       if (!res.ok) return;
-      const data = (await res.json()) as { sessions?: PublicTrackerSession[] };
+      const raw = await res.text();
+      if (!raw) return;
+      const data = JSON.parse(raw) as { sessions?: PublicTrackerSession[] };
       if (Array.isArray(data.sessions)) {
         setSessions(data.sessions);
       }
@@ -35,7 +49,10 @@ export function useLiveSessions() {
 
   const connect = useCallback(() => {
     if (unmountedRef.current) return;
-    if (wsRef.current && (wsRef.current.readyState === WebSocket.OPEN || wsRef.current.readyState === WebSocket.CONNECTING)) {
+    if (
+      wsRef.current &&
+      (wsRef.current.readyState === WebSocket.OPEN || wsRef.current.readyState === WebSocket.CONNECTING)
+    ) {
       return;
     }
 
@@ -80,6 +97,27 @@ export function useLiveSessions() {
             name: msg.name,
             endedAt: Date.now(),
           });
+        } else if (msg.type === 'session:started') {
+          const pending = pendingRequestsRef.current.get(msg.requestId);
+          if (pending) {
+            window.clearTimeout(pending.timer);
+            pendingRequestsRef.current.delete(msg.requestId);
+            pending.resolve({ session: msg.session, ownerToken: msg.ownerToken } satisfies StartSessionResponse);
+          }
+        } else if (msg.type === 'session:stopped') {
+          const pending = pendingRequestsRef.current.get(msg.requestId);
+          if (pending) {
+            window.clearTimeout(pending.timer);
+            pendingRequestsRef.current.delete(msg.requestId);
+            pending.resolve({ ok: true });
+          }
+        } else if (msg.type === 'session:error') {
+          const pending = pendingRequestsRef.current.get(msg.requestId);
+          if (pending) {
+            window.clearTimeout(pending.timer);
+            pendingRequestsRef.current.delete(msg.requestId);
+            pending.reject(new Error(msg.error || 'Tracking request failed.'));
+          }
         }
       } catch {
         // Ignore non-JSON messages
@@ -92,6 +130,11 @@ export function useLiveSessions() {
       if (heartbeatTimerRef.current !== null) {
         window.clearInterval(heartbeatTimerRef.current);
         heartbeatTimerRef.current = null;
+      }
+      for (const [id, pending] of pendingRequestsRef.current.entries()) {
+        window.clearTimeout(pending.timer);
+        pending.reject(new Error('Live connection closed. Please try again.'));
+        pendingRequestsRef.current.delete(id);
       }
       if (reconnectTimerRef.current !== null) {
         window.clearTimeout(reconnectTimerRef.current);
@@ -115,6 +158,10 @@ export function useLiveSessions() {
       unmountedRef.current = true;
       if (reconnectTimerRef.current !== null) window.clearTimeout(reconnectTimerRef.current);
       if (heartbeatTimerRef.current !== null) window.clearInterval(heartbeatTimerRef.current);
+      for (const pending of pendingRequestsRef.current.values()) {
+        window.clearTimeout(pending.timer);
+      }
+      pendingRequestsRef.current.clear();
       if (wsRef.current) {
         wsRef.current.close();
         wsRef.current = null;
@@ -122,11 +169,70 @@ export function useLiveSessions() {
     };
   }, [connect, fetchSnapshot]);
 
-  const sendLocationViaWs = useCallback((payload: Omit<Extract<WsClientMessage, { type: 'location:update' }>, 'type'>): boolean => {
-    const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
-    ws.send(JSON.stringify({ type: 'location:update', ...payload } satisfies WsClientMessage));
-    return true;
+  const sendLocationViaWs = useCallback(
+    (payload: Omit<Extract<WsClientMessage, { type: 'location:update' }>, 'type'>): boolean => {
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+      ws.send(JSON.stringify({ type: 'location:update', ...payload } satisfies WsClientMessage));
+      return true;
+    },
+    []
+  );
+
+  const startSessionViaWs = useCallback(
+    (payload: Omit<Extract<WsClientMessage, { type: 'session:start' }>, 'type' | 'requestId'>): Promise<StartSessionResponse> => {
+      return new Promise((resolve, reject) => {
+        const ws = wsRef.current;
+        if (!ws || ws.readyState !== WebSocket.OPEN) {
+          reject(new Error('WebSocket connection is not open.'));
+          return;
+        }
+        const requestId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+        const timer = window.setTimeout(() => {
+          pendingRequestsRef.current.delete(requestId);
+          reject(new Error('Timed out waiting for tracking server response.'));
+        }, 8000);
+
+        pendingRequestsRef.current.set(requestId, {
+          resolve: (val) => resolve(val as StartSessionResponse),
+          reject,
+          timer,
+        });
+
+        ws.send(JSON.stringify({ type: 'session:start', requestId, ...payload } satisfies WsClientMessage));
+      });
+    },
+    []
+  );
+
+  const stopSessionViaWs = useCallback((sessionId: string, ownerToken: string): Promise<void> => {
+    return new Promise((resolve, reject) => {
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        reject(new Error('WebSocket connection is not open.'));
+        return;
+      }
+      const requestId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      const timer = window.setTimeout(() => {
+        pendingRequestsRef.current.delete(requestId);
+        reject(new Error('Timed out stopping tracking session.'));
+      }, 6000);
+
+      pendingRequestsRef.current.set(requestId, {
+        resolve: () => resolve(),
+        reject,
+        timer,
+      });
+
+      ws.send(
+        JSON.stringify({
+          type: 'session:stop',
+          requestId,
+          sessionId,
+          ownerToken,
+        } satisfies WsClientMessage)
+      );
+    });
   }, []);
 
   const clearEndedNotice = useCallback(() => {
@@ -140,6 +246,8 @@ export function useLiveSessions() {
     endedNotice,
     clearEndedNotice,
     sendLocationViaWs,
+    startSessionViaWs,
+    stopSessionViaWs,
     refreshSessions: fetchSnapshot,
   };
 }
