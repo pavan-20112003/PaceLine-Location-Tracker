@@ -4,7 +4,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
-import type { PublicTrackerSession, WsClientMessage, WsServerMessage } from './src/types/tracking.ts';
+import type {
+  PublicTrackerSession,
+  TrailPoint,
+  WsClientMessage,
+  WsServerMessage,
+} from './src/types/tracking.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -22,18 +27,23 @@ interface InternalSessionRecord {
   lng: number;
   accuracy: number | null;
   heading: number | null;
+  placeName: string | null;
+  lastGeocodedLat: number | null;
+  lastGeocodedLng: number | null;
+  lastGeocodeAt: number;
   currentSpeedKmh: number;
   avgSpeedKmh: number;
   maxSpeedKmh: number;
   totalDistanceKm: number;
   speedSamplesSum: number;
   speedSamplesCount: number;
-  trail: [number, number][];
+  trailPoints: TrailPoint[];
   startedAt: number;
   updatedAt: number;
 }
 
 const sessions = new Map<string, InternalSessionRecord>();
+const geocodeCache = new Map<string, { placeName: string; cachedAt: number }>();
 
 function hashToken(token: string): string {
   return crypto.createHash('sha256').update(token, 'utf8').digest('hex');
@@ -91,6 +101,74 @@ function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): nu
   return R * c;
 }
 
+async function reverseGeocodePlace(lat: number, lng: number): Promise<string | null> {
+  // Quantize to ~110m grid so nearby moves hit cache cleanly
+  const cacheKey = `${lat.toFixed(3)},${lng.toFixed(3)}`;
+  const cached = geocodeCache.get(cacheKey);
+  if (cached && Date.now() - cached.cachedAt < 30 * 60 * 1000) {
+    return cached.placeName;
+  }
+
+  try {
+    const url = new URL('https://nominatim.openstreetmap.org/reverse');
+    url.searchParams.set('format', 'jsonv2');
+    url.searchParams.set('lat', String(lat));
+    url.searchParams.set('lon', String(lng));
+    url.searchParams.set('zoom', '16');
+    url.searchParams.set('addressdetails', '1');
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
+    const res = await fetch(url.toString(), {
+      headers: {
+        'User-Agent': 'PaceLineLiveTracker/1.0',
+        Accept: 'application/json',
+      },
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      name?: string;
+      display_name?: string;
+      address?: Record<string, string | undefined>;
+    };
+
+    const addr = data.address ?? {};
+    const primary =
+      addr.road ||
+      addr.neighbourhood ||
+      addr.suburb ||
+      addr.village ||
+      addr.town ||
+      data.name;
+    const secondary =
+      addr.suburb && addr.suburb !== primary
+        ? addr.suburb
+        : addr.city || addr.town || addr.county || addr.state_district || addr.state;
+
+    const parts = [primary, secondary].filter((p): p is string => Boolean(p && p.trim()));
+    const placeName =
+      parts.length > 0
+        ? parts.slice(0, 2).join(', ')
+        : data.display_name
+          ? data.display_name.split(',').slice(0, 2).join(',').trim()
+          : null;
+
+    if (placeName) {
+      if (geocodeCache.size > 500) {
+        const firstKey = geocodeCache.keys().next().value;
+        if (firstKey) geocodeCache.delete(firstKey);
+      }
+      geocodeCache.set(cacheKey, { placeName, cachedAt: Date.now() });
+    }
+    return placeName;
+  } catch {
+    return null;
+  }
+}
+
 function toPublicSession(record: InternalSessionRecord): PublicTrackerSession {
   return {
     id: record.id,
@@ -99,11 +177,13 @@ function toPublicSession(record: InternalSessionRecord): PublicTrackerSession {
     lng: record.lng,
     accuracy: record.accuracy,
     heading: record.heading,
+    placeName: record.placeName,
     currentSpeedKmh: Number(record.currentSpeedKmh.toFixed(1)),
     avgSpeedKmh: Number(record.avgSpeedKmh.toFixed(1)),
     maxSpeedKmh: Number(record.maxSpeedKmh.toFixed(1)),
     totalDistanceKm: Number(record.totalDistanceKm.toFixed(3)),
-    trail: record.trail,
+    trail: record.trailPoints.map((pt) => [pt.lng, pt.lat]),
+    trailPoints: record.trailPoints,
     startedAt: record.startedAt,
     updatedAt: record.updatedAt,
   };
@@ -177,13 +257,23 @@ function createSessionRecord(input: {
     lng: input.lng,
     accuracy,
     heading,
+    placeName: null,
+    lastGeocodedLat: null,
+    lastGeocodedLng: null,
+    lastGeocodeAt: 0,
     currentSpeedKmh: initialSpeedKmh,
     avgSpeedKmh: initialSpeedKmh,
     maxSpeedKmh: initialSpeedKmh,
     totalDistanceKm: 0,
     speedSamplesSum: initialSpeedKmh,
     speedSamplesCount: 1,
-    trail: [[input.lng, input.lat]],
+    trailPoints: [
+      {
+        lat: input.lat,
+        lng: input.lng,
+        speedKmh: Number(initialSpeedKmh.toFixed(1)),
+      },
+    ],
     startedAt: now,
     updatedAt: now,
   };
@@ -211,11 +301,9 @@ function applyLocationUpdate(
   const deltaKm = haversineKm(record.lat, record.lng, payload.lat, payload.lng);
   const deltaMeters = deltaKm * 1000;
 
-  // Reject impossible teleportation spikes (> 400 m/s) while allowing normal travel
   const impliedKmh = (deltaKm / dtSeconds) * 3600;
   const isPlausibleStep = impliedKmh <= 1400;
 
-  // Filter GPS drift when stationary: only accumulate distance when displacement exceeds minimal jitter
   const minMoveMeters =
     payload.accuracy && payload.accuracy > 15 ? Math.min(payload.accuracy * 0.35, 18) : 3.5;
 
@@ -227,7 +315,6 @@ function applyLocationUpdate(
     nextCurrentSpeed = impliedKmh < 1.5 ? 0 : Math.min(impliedKmh, 450);
   }
 
-  // Gentle exponential smoothing to avoid jumpy GPS spikes
   if (record.updatedAt > record.startedAt) {
     record.currentSpeedKmh =
       nextCurrentSpeed === 0 && record.currentSpeedKmh < 2.5
@@ -239,13 +326,17 @@ function applyLocationUpdate(
 
   if (isPlausibleStep && deltaMeters >= minMoveMeters) {
     record.totalDistanceKm += deltaKm;
-    const lastPoint = record.trail[record.trail.length - 1];
-    if (!lastPoint || lastPoint[0] !== payload.lng || lastPoint[1] !== payload.lat) {
-      record.trail.push([payload.lng, payload.lat]);
-      if (record.trail.length > MAX_TRAIL_POINTS) {
-        const head = record.trail[0];
-        const tail = record.trail.slice(1).filter((_, idx) => idx % 2 === 1);
-        record.trail = [head, ...tail];
+    const lastPoint = record.trailPoints[record.trailPoints.length - 1];
+    if (!lastPoint || lastPoint.lat !== payload.lat || lastPoint.lng !== payload.lng) {
+      record.trailPoints.push({
+        lat: payload.lat,
+        lng: payload.lng,
+        speedKmh: Number(record.currentSpeedKmh.toFixed(1)),
+      });
+      if (record.trailPoints.length > MAX_TRAIL_POINTS) {
+        const head = record.trailPoints[0];
+        const tail = record.trailPoints.slice(1).filter((_, idx) => idx % 2 === 1);
+        record.trailPoints = [head, ...tail];
       }
     }
   }
@@ -288,6 +379,39 @@ async function startServer() {
         client.send(encoded);
       }
     }
+  }
+
+  function schedulePlaceEnrichment(sessionId: string) {
+    const record = sessions.get(sessionId);
+    if (!record) return;
+
+    const now = Date.now();
+    const movedKm =
+      record.lastGeocodedLat !== null && record.lastGeocodedLng !== null
+        ? haversineKm(record.lastGeocodedLat, record.lastGeocodedLng, record.lat, record.lng)
+        : Infinity;
+
+    if (record.placeName && movedKm < 0.08 && now - record.lastGeocodeAt < 45_000) {
+      return;
+    }
+    if (now - record.lastGeocodeAt < 8_000) {
+      return;
+    }
+
+    record.lastGeocodeAt = now;
+    const targetLat = record.lat;
+    const targetLng = record.lng;
+
+    void reverseGeocodePlace(targetLat, targetLng).then((placeName) => {
+      const current = sessions.get(sessionId);
+      if (!current || !placeName) return;
+      current.lastGeocodedLat = targetLat;
+      current.lastGeocodedLng = targetLng;
+      if (current.placeName !== placeName) {
+        current.placeName = placeName;
+        broadcast({ type: 'session:upsert', session: toPublicSession(current) });
+      }
+    });
   }
 
   wss.on('connection', (ws) => {
@@ -337,6 +461,7 @@ async function startServer() {
             } satisfies WsServerMessage)
           );
           broadcast({ type: 'session:upsert', session: result.session });
+          schedulePlaceEnrichment(result.session.id);
           return;
         }
 
@@ -379,6 +504,7 @@ async function startServer() {
             reportedSpeedMs: parseOptionalNumber(msg.reportedSpeedMs, 0, 400),
           });
           broadcast({ type: 'session:upsert', session: updated });
+          schedulePlaceEnrichment(record.id);
         }
       } catch {
         // Ignore malformed WebSocket frames safely
@@ -388,6 +514,17 @@ async function startServer() {
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, activeSessions: sessions.size });
+  });
+
+  app.get('/api/geocode', async (req, res) => {
+    const lat = Number(req.query.lat);
+    const lng = Number(req.query.lng);
+    if (!isValidLat(lat) || !isValidLng(lng)) {
+      res.status(400).json({ error: 'Valid lat and lng query parameters are required.' });
+      return;
+    }
+    const placeName = await reverseGeocodePlace(lat, lng);
+    res.json({ placeName });
   });
 
   app.get('/api/sessions', (_req, res) => {
@@ -411,6 +548,8 @@ async function startServer() {
     }
 
     broadcast({ type: 'session:upsert', session: result.session });
+    schedulePlaceEnrichment(result.session.id);
+
     res.status(201).json({
       session: result.session,
       ownerToken: result.ownerToken,
@@ -446,6 +585,7 @@ async function startServer() {
     });
 
     broadcast({ type: 'session:upsert', session: updated });
+    schedulePlaceEnrichment(record.id);
     res.json({ session: updated });
   });
 

@@ -1,3 +1,9 @@
+export interface TrailPoint {
+  lat: number;
+  lng: number;
+  speedKmh: number;
+}
+
 export interface PublicTrackerSession {
   id: string;
   name: string;
@@ -5,11 +11,13 @@ export interface PublicTrackerSession {
   lng: number;
   accuracy: number | null;
   heading: number | null;
+  placeName: string | null;
   currentSpeedKmh: number;
   avgSpeedKmh: number;
   maxSpeedKmh: number;
   totalDistanceKm: number;
   trail: [number, number][];
+  trailPoints: TrailPoint[];
   startedAt: number;
   updatedAt: number;
 }

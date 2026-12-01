@@ -3,6 +3,7 @@ import { Check, Copy, MapPin, Navigation, ShieldCheck, Square } from 'lucide-rea
 import type { GeoPermissionState } from '../hooks/useBroadcaster';
 import type { PublicTrackerSession } from '../types/tracking';
 import { formatDistance, formatElapsed, formatSpeed } from '../utils/formatters';
+import { getSpeedColorInfo } from '../utils/speedColor';
 import { LiveMap } from './LiveMap';
 
 interface ShareTabProps {
@@ -57,9 +58,12 @@ export function ShareTab({
   };
 
   if (isTracking && activeSession) {
+    const currentSpeedStyle = getSpeedColorInfo(activeSession.currentSpeedKmh);
+    const avgSpeedStyle = getSpeedColorInfo(activeSession.avgSpeedKmh);
+
     return (
       <div className="h-full grid grid-cols-1 lg:grid-cols-12 gap-4 lg:gap-6 items-stretch">
-        <div className="lg:col-span-8 min-h-[300px] sm:min-h-[380px] lg:min-h-0 flex flex-col">
+        <div className="lg:col-span-8 flex flex-col">
           <LiveMap session={activeSession} />
         </div>
 
@@ -70,6 +74,12 @@ export function ShareTab({
               <h2 className="mt-1 font-display text-2xl font-bold tracking-tight text-[#111C18] truncate">
                 {activeSession.name}
               </h2>
+              <p className="mt-1 text-xs text-[#4B5B55] flex items-center gap-1.5">
+                <MapPin className="w-3.5 h-3.5 text-[#0D6E5C] shrink-0" />
+                <span className="truncate">
+                  {activeSession.placeName || 'Locating street & area name...'}
+                </span>
+              </p>
               <p className="mt-1 text-xs text-[#4B5B55]">
                 {formatDistance(activeSession.totalDistanceKm)}
                 <span className="mx-1.5" aria-hidden="true">
@@ -84,24 +94,38 @@ export function ShareTab({
             </div>
 
             <div className="grid grid-cols-2 gap-3">
-              <div className="rounded-2xl bg-[#EFF3F1] p-4">
-                <p className="text-xs font-medium text-[#4B5B55]">Current speed</p>
+              <div className={`rounded-2xl p-4 transition-colors ${currentSpeedStyle.surfaceBg}`}>
+                <div className="flex items-center justify-between gap-1">
+                  <p className={`text-xs font-medium ${currentSpeedStyle.textColor}`}>Current speed</p>
+                </div>
                 <div className="mt-1.5 flex items-baseline gap-1.5">
-                  <span className="font-telemetry text-3xl font-bold text-[#111C18]">
+                  <span
+                    className="font-telemetry text-3xl font-bold"
+                    style={{ color: currentSpeedStyle.hex }}
+                  >
                     {formatSpeed(activeSession.currentSpeedKmh)}
                   </span>
-                  <span className="text-xs font-medium text-[#4B5B55]">km/h</span>
+                  <span className={`text-xs font-medium ${currentSpeedStyle.textColor}`}>km/h</span>
                 </div>
+                <p className={`mt-1 text-[11px] font-medium ${currentSpeedStyle.textColor}`}>
+                  {currentSpeedStyle.label}
+                </p>
               </div>
 
-              <div className="rounded-2xl bg-[#EFF3F1] p-4">
-                <p className="text-xs font-medium text-[#4B5B55]">Average speed</p>
+              <div className={`rounded-2xl p-4 transition-colors ${avgSpeedStyle.surfaceBg}`}>
+                <p className={`text-xs font-medium ${avgSpeedStyle.textColor}`}>Average speed</p>
                 <div className="mt-1.5 flex items-baseline gap-1.5">
-                  <span className="font-telemetry text-3xl font-bold text-[#111C18]">
+                  <span
+                    className="font-telemetry text-3xl font-bold"
+                    style={{ color: avgSpeedStyle.hex }}
+                  >
                     {formatSpeed(activeSession.avgSpeedKmh)}
                   </span>
-                  <span className="text-xs font-medium text-[#4B5B55]">km/h</span>
+                  <span className={`text-xs font-medium ${avgSpeedStyle.textColor}`}>km/h</span>
                 </div>
+                <p className={`mt-1 text-[11px] font-medium ${avgSpeedStyle.textColor}`}>
+                  Trip average
+                </p>
               </div>
             </div>
 
@@ -132,7 +156,7 @@ export function ShareTab({
           </section>
 
           <p className="px-2 text-xs text-[#4B5B55] leading-relaxed">
-            Anyone opening your link or selecting your name in Tracking sees your live location and speed in read-only mode until you tap Untrack Me.
+            Anyone opening your link or selecting your name in Tracking sees your live location, street name, and color-coded speed in read-only mode until you tap Untrack Me.
           </p>
         </div>
       </div>
@@ -210,11 +234,11 @@ export function ShareTab({
         </section>
       </div>
 
-      <div className="lg:col-span-7 min-h-[260px] sm:min-h-[340px] lg:min-h-0 flex flex-col">
+      <div className="lg:col-span-7 flex flex-col">
         <LiveMap
           session={null}
           emptyTitle="Ready to broadcast"
-          emptySubtitle="Your live map marker, route trail, and km/h speed will stream here once you tap Track Me."
+          emptySubtitle="Your live map marker, street name, speed-colored route trail, and km/h speed will stream here once you tap Track Me."
         />
       </div>
     </div>

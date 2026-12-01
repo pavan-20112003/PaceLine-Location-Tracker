@@ -97,10 +97,10 @@ export function AboutTab() {
             <Map className="w-5 h-5" />
           </div>
           <h3 className="mt-4 font-display text-base font-semibold text-[#111C18]">
-            Open-source map & privacy
+            Open-source map &amp; privacy
           </h3>
           <p className="mt-1.5 text-sm text-[#4B5B55] leading-relaxed">
-            Maps render open-source OpenStreetMap light vector tiles via MapLibre GL. Route coordinates live strictly in active session memory and are erased when you tap Untrack Me.
+            Maps render open-source OpenStreetMap roads, footpaths, and street names with speed-colored route trails. Live coordinates and place names clear immediately when you tap Untrack Me.
           </p>
         </div>
       </section>
