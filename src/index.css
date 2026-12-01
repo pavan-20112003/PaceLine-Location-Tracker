@@ -1,0 +1,73 @@
+@import "tailwindcss";
+@import "maplibre-gl/dist/maplibre-gl.css";
+
+@layer base {
+  :root {
+    --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+    --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+    --md-surface: #F6F8F7;
+    --md-surface-container-low: #EFF3F1;
+    --md-surface-container: #E7ECEA;
+    --md-surface-container-high: #FFFFFF;
+    --md-primary: #0D6E5C;
+    --md-on-primary: #FFFFFF;
+    --md-primary-container: #CBECE3;
+    --md-on-primary-container: #06382E;
+    --md-error: #B3261E;
+    --md-error-container: #F9DEDC;
+    --md-on-error-container: #410E0B;
+    --md-on-surface: #111C18;
+    --md-on-surface-variant: #4B5B55;
+    --md-outline-variant: rgba(17, 28, 24, 0.1);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    font-family: var(--font-sans);
+    background-color: var(--md-surface);
+    color: var(--md-on-surface);
+  }
+
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: var(--font-display);
+  }
+
+  .font-telemetry {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Material You expressive tactile curve & reduced-motion compliance */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Clean MapLibre attribution styling so it sits unobtrusively */
+.maplibregl-ctrl-attrib {
+  font-size: 10px !important;
+  background: rgba(255, 255, 255, 0.78) !important;
+  backdrop-filter: blur(6px);
+  border-radius: 10px 0 0 0 !important;
+  color: #4B5B55 !important;
+}
+
+.maplibregl-ctrl-group {
+  border-radius: 16px !important;
+  border: 1px solid rgba(17, 28, 24, 0.08) !important;
+  box-shadow: 0 2px 10px rgba(17, 28, 24, 0.06) !important;
+  overflow: hidden;
+}

@@ -1,0 +1,412 @@
+import crypto from 'node:crypto';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+import { WebSocketServer, WebSocket } from 'ws';
+import type { PublicTrackerSession, WsClientMessage, WsServerMessage } from './src/types/tracking.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 3000);
+const STALE_TIMEOUT_MS = 5 * 60 * 1000;
+const MAX_TRAIL_POINTS = 600;
+const MAX_ACTIVE_SESSIONS = 100;
+
+interface InternalSessionRecord {
+  id: string;
+  name: string;
+  tokenHash: string;
+  lat: number;
+  lng: number;
+  accuracy: number | null;
+  heading: number | null;
+  currentSpeedKmh: number;
+  avgSpeedKmh: number;
+  maxSpeedKmh: number;
+  totalDistanceKm: number;
+  speedSamplesSum: number;
+  speedSamplesCount: number;
+  trail: [number, number][];
+  startedAt: number;
+  updatedAt: number;
+}
+
+const sessions = new Map<string, InternalSessionRecord>();
+
+function hashToken(token: string): string {
+  return crypto.createHash('sha256').update(token, 'utf8').digest('hex');
+}
+
+function verifyToken(providedToken: string, expectedHash: string): boolean {
+  if (!providedToken || typeof providedToken !== 'string') return false;
+  const providedHash = hashToken(providedToken);
+  const bufA = Buffer.from(providedHash, 'hex');
+  const bufB = Buffer.from(expectedHash, 'hex');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function sanitizeName(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, 32);
+  return cleaned.length >= 1 ? cleaned : null;
+}
+
+function makeSessionId(name: string): string {
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 16);
+  const suffix = crypto.randomBytes(3).toString('hex');
+  return slug ? `${slug}-${suffix}` : `trip-${suffix}`;
+}
+
+function isValidLat(lat: unknown): lat is number {
+  return typeof lat === 'number' && Number.isFinite(lat) && lat >= -90 && lat <= 90;
+}
+
+function isValidLng(lng: unknown): lng is number {
+  return typeof lng === 'number' && Number.isFinite(lng) && lng >= -180 && lng <= 180;
+}
+
+function parseOptionalNumber(val: unknown, min: number, max: number): number | null {
+  if (val === null || val === undefined) return null;
+  if (typeof val !== 'number' || !Number.isFinite(val)) return null;
+  if (val < min || val > max) return null;
+  return val;
+}
+
+function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const R = 6371;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return R * c;
+}
+
+function toPublicSession(record: InternalSessionRecord): PublicTrackerSession {
+  return {
+    id: record.id,
+    name: record.name,
+    lat: record.lat,
+    lng: record.lng,
+    accuracy: record.accuracy,
+    heading: record.heading,
+    currentSpeedKmh: Number(record.currentSpeedKmh.toFixed(1)),
+    avgSpeedKmh: Number(record.avgSpeedKmh.toFixed(1)),
+    maxSpeedKmh: Number(record.maxSpeedKmh.toFixed(1)),
+    totalDistanceKm: Number(record.totalDistanceKm.toFixed(3)),
+    trail: record.trail,
+    startedAt: record.startedAt,
+    updatedAt: record.updatedAt,
+  };
+}
+
+function getAllPublicSessions(): PublicTrackerSession[] {
+  return Array.from(sessions.values())
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .map(toPublicSession);
+}
+
+function extractBearerToken(authHeader: string | undefined): string | null {
+  if (!authHeader || typeof authHeader !== 'string') return null;
+  const parts = authHeader.split(' ');
+  if (parts.length !== 2 || parts[0] !== 'Bearer') return null;
+  return parts[1] || null;
+}
+
+function applyLocationUpdate(
+  record: InternalSessionRecord,
+  payload: {
+    lat: number;
+    lng: number;
+    accuracy: number | null;
+    heading: number | null;
+    reportedSpeedMs: number | null;
+  }
+): PublicTrackerSession {
+  const now = Date.now();
+  const dtSeconds = Math.max((now - record.updatedAt) / 1000, 0.25);
+  const deltaKm = haversineKm(record.lat, record.lng, payload.lat, payload.lng);
+  const deltaMeters = deltaKm * 1000;
+
+  // Reject impossible teleportation spikes (> 400 m/s) while allowing normal travel
+  const impliedKmh = (deltaKm / dtSeconds) * 3600;
+  const isPlausibleStep = impliedKmh <= 1400;
+
+  // Filter GPS drift when stationary: only accumulate distance when displacement exceeds minimal jitter
+  const minMoveMeters = payload.accuracy && payload.accuracy > 15 ? Math.min(payload.accuracy * 0.35, 18) : 3.5;
+
+  let nextCurrentSpeed = 0;
+  if (payload.reportedSpeedMs !== null && payload.reportedSpeedMs >= 0) {
+    const hardwareKmh = payload.reportedSpeedMs * 3.6;
+    nextCurrentSpeed = hardwareKmh < 1.2 ? 0 : Math.min(hardwareKmh, 450);
+  } else if (isPlausibleStep && deltaMeters >= minMoveMeters) {
+    nextCurrentSpeed = impliedKmh < 1.5 ? 0 : Math.min(impliedKmh, 450);
+  }
+
+  // Gentle exponential smoothing to avoid jumpy GPS spikes
+  if (record.updatedAt > record.startedAt) {
+    record.currentSpeedKmh =
+      nextCurrentSpeed === 0 && record.currentSpeedKmh < 2.5
+        ? 0
+        : record.currentSpeedKmh * 0.3 + nextCurrentSpeed * 0.7;
+  } else {
+    record.currentSpeedKmh = nextCurrentSpeed;
+  }
+
+  if (isPlausibleStep && deltaMeters >= minMoveMeters) {
+    record.totalDistanceKm += deltaKm;
+    const lastPoint = record.trail[record.trail.length - 1];
+    if (!lastPoint || lastPoint[0] !== payload.lng || lastPoint[1] !== payload.lat) {
+      record.trail.push([payload.lng, payload.lat]);
+      if (record.trail.length > MAX_TRAIL_POINTS) {
+        // Keep the origin point and downsample older trail segments smoothly
+        const head = record.trail[0];
+        const tail = record.trail.slice(1).filter((_, idx) => idx % 2 === 1);
+        record.trail = [head, ...tail];
+      }
+    }
+  }
+
+  record.lat = payload.lat;
+  record.lng = payload.lng;
+  record.accuracy = payload.accuracy;
+  record.heading = payload.heading;
+  record.updatedAt = now;
+
+  if (record.currentSpeedKmh > record.maxSpeedKmh) {
+    record.maxSpeedKmh = record.currentSpeedKmh;
+  }
+
+  record.speedSamplesSum += record.currentSpeedKmh;
+  record.speedSamplesCount += 1;
+
+  const elapsedHours = (now - record.startedAt) / 3_600_000;
+  if (record.totalDistanceKm >= 0.01 && elapsedHours > 1 / 3600) {
+    record.avgSpeedKmh = Math.min(record.totalDistanceKm / elapsedHours, 450);
+  } else {
+    record.avgSpeedKmh = record.speedSamplesSum / record.speedSamplesCount;
+  }
+
+  return toPublicSession(record);
+}
+
+async function startServer() {
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '16kb' }));
+
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 16 * 1024 });
+
+  function broadcast(message: WsServerMessage) {
+    const encoded = JSON.stringify(message);
+    for (const client of wss.clients) {
+      if (client.readyState === WebSocket.OPEN) {
+        client.send(encoded);
+      }
+    }
+  }
+
+  wss.on('connection', (ws) => {
+    const initPayload: WsServerMessage = {
+      type: 'sessions:init',
+      sessions: getAllPublicSessions(),
+    };
+    ws.send(JSON.stringify(initPayload));
+
+    ws.on('message', (rawData) => {
+      try {
+        const text = typeof rawData === 'string' ? rawData : rawData.toString('utf8');
+        const msg = JSON.parse(text) as WsClientMessage;
+        if (!msg || typeof msg !== 'object') return;
+
+        if (msg.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong' } satisfies WsServerMessage));
+          return;
+        }
+
+        if (msg.type === 'location:update') {
+          if (typeof msg.sessionId !== 'string' || typeof msg.ownerToken !== 'string') return;
+          const record = sessions.get(msg.sessionId);
+          if (!record) return;
+          if (!verifyToken(msg.ownerToken, record.tokenHash)) return;
+          if (!isValidLat(msg.lat) || !isValidLng(msg.lng)) return;
+
+          const updated = applyLocationUpdate(record, {
+            lat: msg.lat,
+            lng: msg.lng,
+            accuracy: parseOptionalNumber(msg.accuracy, 0, 50000),
+            heading: parseOptionalNumber(msg.heading, 0, 360),
+            reportedSpeedMs: parseOptionalNumber(msg.reportedSpeedMs, 0, 400),
+          });
+          broadcast({ type: 'session:upsert', session: updated });
+        }
+      } catch {
+        // Ignore malformed WebSocket frames safely
+      }
+    });
+  });
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, activeSessions: sessions.size });
+  });
+
+  app.get('/api/sessions', (_req, res) => {
+    res.json({ sessions: getAllPublicSessions() });
+  });
+
+  app.post('/api/sessions/start', (req, res) => {
+    if (sessions.size >= MAX_ACTIVE_SESSIONS) {
+      res.status(429).json({ error: 'Maximum active broadcasts reached. Please try again shortly.' });
+      return;
+    }
+
+    const body = req.body ?? {};
+    const name = sanitizeName(body.name);
+    if (!name) {
+      res.status(400).json({ error: 'Please enter a valid display name (1–32 characters).' });
+      return;
+    }
+
+    if (!isValidLat(body.lat) || !isValidLng(body.lng)) {
+      res.status(400).json({ error: 'Valid GPS coordinates are required to start tracking.' });
+      return;
+    }
+
+    const accuracy = parseOptionalNumber(body.accuracy, 0, 50000);
+    const heading = parseOptionalNumber(body.heading, 0, 360);
+    const reportedSpeedMs = parseOptionalNumber(body.reportedSpeedMs, 0, 400);
+    const initialSpeedKmh =
+      reportedSpeedMs !== null && reportedSpeedMs * 3.6 >= 1.2
+        ? Math.min(reportedSpeedMs * 3.6, 450)
+        : 0;
+
+    const now = Date.now();
+    const id = makeSessionId(name);
+    const ownerToken = crypto.randomBytes(32).toString('hex');
+
+    const record: InternalSessionRecord = {
+      id,
+      name,
+      tokenHash: hashToken(ownerToken),
+      lat: body.lat,
+      lng: body.lng,
+      accuracy,
+      heading,
+      currentSpeedKmh: initialSpeedKmh,
+      avgSpeedKmh: initialSpeedKmh,
+      maxSpeedKmh: initialSpeedKmh,
+      totalDistanceKm: 0,
+      speedSamplesSum: initialSpeedKmh,
+      speedSamplesCount: 1,
+      trail: [[body.lng, body.lat]],
+      startedAt: now,
+      updatedAt: now,
+    };
+
+    sessions.set(id, record);
+    const publicSession = toPublicSession(record);
+    broadcast({ type: 'session:upsert', session: publicSession });
+
+    res.status(201).json({
+      session: publicSession,
+      ownerToken,
+    });
+  });
+
+  app.post('/api/sessions/:id/update', (req, res) => {
+    const id = req.params.id;
+    const record = sessions.get(id);
+    if (!record) {
+      res.status(404).json({ error: 'Tracking session not found or already ended.' });
+      return;
+    }
+
+    const token = extractBearerToken(req.headers.authorization);
+    if (!token || !verifyToken(token, record.tokenHash)) {
+      res.status(403).json({ error: 'Only the broadcaster browser can update this session.' });
+      return;
+    }
+
+    const body = req.body ?? {};
+    if (!isValidLat(body.lat) || !isValidLng(body.lng)) {
+      res.status(400).json({ error: 'Invalid GPS coordinates.' });
+      return;
+    }
+
+    const updated = applyLocationUpdate(record, {
+      lat: body.lat,
+      lng: body.lng,
+      accuracy: parseOptionalNumber(body.accuracy, 0, 50000),
+      heading: parseOptionalNumber(body.heading, 0, 360),
+      reportedSpeedMs: parseOptionalNumber(body.reportedSpeedMs, 0, 400),
+    });
+
+    broadcast({ type: 'session:upsert', session: updated });
+    res.json({ session: updated });
+  });
+
+  app.post('/api/sessions/:id/stop', (req, res) => {
+    const id = req.params.id;
+    const record = sessions.get(id);
+    if (!record) {
+      res.status(404).json({ error: 'Tracking session not found or already ended.' });
+      return;
+    }
+
+    const token = extractBearerToken(req.headers.authorization);
+    if (!token || !verifyToken(token, record.tokenHash)) {
+      res.status(403).json({ error: 'Only the broadcaster browser can end this session.' });
+      return;
+    }
+
+    sessions.delete(id);
+    broadcast({ type: 'session:ended', sessionId: id, name: record.name });
+    res.json({ ok: true });
+  });
+
+  // Clean up abandoned sessions whose browser closed without clicking Untrack Me
+  setInterval(() => {
+    const cutoff = Date.now() - STALE_TIMEOUT_MS;
+    for (const [id, record] of sessions.entries()) {
+      if (record.updatedAt < cutoff) {
+        sessions.delete(id);
+        broadcast({ type: 'session:ended', sessionId: id, name: record.name });
+      }
+    }
+  }, 30_000).unref();
+
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true, hmr: false },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`PaceLine server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

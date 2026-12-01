@@ -1,0 +1,6 @@
+{
+  "name": "PaceLine — Live Location & Speed Tracker",
+  "description": "Share your live GPS location, route trail, and real-time speed in km/h with read-only viewers on an open-source map.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
